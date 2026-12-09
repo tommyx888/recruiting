@@ -1593,29 +1593,51 @@ async function fetchInterimPositions() {
             requests = requestResult?.requests || [];
         }
 
-        return new Set(
-            requests
-                .filter(r => (r.contract_type === 'interim' || r.position_type === 'interim') && r.position)
-                .map(r => r.position)
-        );
+        // A job title is an interim fallback only when every request with that
+        // title is interim. Manufacturing Engineer exists as both #113 (interim,
+        // filled) and #127 (permanent, open); the old title match put every
+        // candidate with that name into INTERIM.
+        const flagsByTitle = new Map();
+        for (const request of requests) {
+            const title = String(request?.position || '').trim().toLowerCase();
+            if (!title) continue;
+            const flags = flagsByTitle.get(title) || { interim: false, other: false };
+            if (resolveRequestContractType(request) === 'interim') flags.interim = true;
+            else flags.other = true;
+            flagsByTitle.set(title, flags);
+        }
+        const exclusiveInterimTitles = new Set();
+        for (const [title, flags] of flagsByTitle) {
+            if (flags.interim && !flags.other) exclusiveInterimTitles.add(title);
+        }
+        return exclusiveInterimTitles;
     } catch (error) {
         console.warn('Could not load interim positions for candidate switcher:', error);
         return new Set();
     }
 }
 
+function linkedRequestOf(candidate) {
+    const request = candidate?.recruiting_request;
+    if (Array.isArray(request)) return request[0] || null;
+    if (request && typeof request === 'object') return request;
+    return null;
+}
+
 function splitCandidatesByMode(candidates, interimPositions) {
     const interimPositionSet = new Set(
         Array.from(interimPositions || []).map((p) => String(p || '').trim().toLowerCase())
     );
-    const isInterimByLinkedRequest = (candidate) => {
-        const request = candidate?.recruiting_request;
-        if (!request || typeof request !== 'object') return false;
-        return request.contract_type === 'interim' || request.position_type === 'interim';
+    const isInterimCandidate = (candidate) => {
+        const request = linkedRequestOf(candidate);
+        if (request && (request.contract_type != null || request.position_type != null)) {
+            return resolveRequestContractType(request) === 'interim';
+        }
+        // Linked, but the request row did not come back: do not inherit another
+        // request that only shares the job title.
+        if (candidate?.recruiting_request_id != null) return false;
+        return interimPositionSet.has(String(candidate?.position || '').trim().toLowerCase());
     };
-    const isInterimPosition = (position) => interimPositionSet.has(String(position || '').trim().toLowerCase());
-    const isInterimCandidate = (candidate) =>
-        isInterimByLinkedRequest(candidate) || isInterimPosition(candidate?.position);
     const interimCandidates = candidates.filter(c => isInterimCandidate(c));
     const permanentCandidates = candidates.filter(c => !isInterimCandidate(c));
     return { permanentCandidates, interimCandidates };
